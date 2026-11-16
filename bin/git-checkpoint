@@ -599,6 +599,14 @@ fi
 cd "$REPO_ROOT" || { error "Cannot cd into: $REPO_ROOT"; exit 1; }
 REPO_NAME="$(basename "$(pwd)")"
 
+# --- Per-repo opt-out: `git config gitmark.checkpoint false` ---
+# For checkouts this machine can never push (e.g. a pull-only peer clone):
+# committing there only builds a local backlog that diverges from origin.
+if [[ "$(git config --get --type=bool gitmark.checkpoint 2>/dev/null || true)" == "false" ]]; then
+  log "gitmark.checkpoint=false for $REPO_NAME; skipping."
+  exit 0
+fi
+
 # --- Single-instance lock per repo, so concurrent runs can't corrupt state ---
 GIT_DIR="$(git rev-parse --git-dir)"
 if command -v flock >/dev/null 2>&1; then

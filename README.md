@@ -118,6 +118,12 @@ git-ai-resolver
 git-ai-resolver merge
 ```
 
+Opt a repo out (for example a pull-only clone this machine can never push):
+
+```sh
+git -C ~/code/someproject config gitmark.checkpoint false
+```
+
 ## Commit narration
 
 Instead of a generic `checkpoint: <timestamp> auto-commit`, `git-checkpoint`
