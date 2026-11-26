@@ -86,6 +86,19 @@ git log -1 --format=%B | grep -q 'Areas:' && ok "message lists areas" || no "mes
 n=$(git rev-list --count HEAD); "$AC" run . --force-quiet >/dev/null 2>&1
 [ "$(git rev-list --count HEAD)" = "$n" ] && ok "second pass is a no-op" || no "second pass is a no-op"
 
+echo "-- held files are hidden from status, then released when fixed"
+st="$(git status --porcelain)"
+echo "$st" | grep -qE 'leak.md|cert.pem|big.md' && no "held files hidden from git status" || ok "held files hidden from git status"
+echo 'now clean' >leak.md
+echo 'tracked edit sk-LIVE999' >>a.md
+"$AC" run . --force-quiet >/dev/null 2>&1
+git ls-files | grep -qx leak.md && ok "fixed file is committed on the next pass" || no "fixed file is committed on the next pass"
+git show HEAD:a.md | grep -q 'sk-LIVE' && no "tracked file with secret NOT committed" || ok "tracked file with secret NOT committed"
+git status --porcelain | grep -q 'a.md' && no "held tracked edit hidden from status" || ok "held tracked edit hidden from status"
+echo 'fine again' >a.md
+"$AC" run . --force-quiet >/dev/null 2>&1
+git show HEAD:a.md | grep -q 'fine again' && ok "released tracked file committed" || no "released tracked file committed"
+
 echo "-- batching + deletion"
 for i in 1 2 3 4 5 6 7; do echo "n$i" >"Projects/X/n$i.md"; done
 before=$(git rev-list --count HEAD)

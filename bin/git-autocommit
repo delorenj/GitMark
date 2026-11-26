@@ -441,6 +441,73 @@ def stage(repo: Repo, files: dict[str, str]) -> None:
         repo.git("add", "-A", *flags, input=nul(sorted(by_kind["A"])), text=False)
 
 
+# --------------------------------------------------------------------------
+# hiding held-back files so `git status` / `git unpushed` stay clean
+# --------------------------------------------------------------------------
+
+EXC_BEGIN = "# >>> git-autocommit held (managed; rewritten every pass)"
+EXC_END = "# <<< git-autocommit held"
+
+
+def _exclude_path(repo: Repo) -> Path:
+    return repo.gitdir / "info" / "exclude"
+
+
+def _gitignore_escape(path: str) -> str:
+    out = "".join("\\" + c if c in "\\*?[]" else c for c in path)
+    if out.startswith(("#", "!")):
+        out = "\\" + out
+    if out.endswith(" "):
+        out = out[:-1] + "\\ "
+    return "/" + out
+
+
+def unhide_held(repo: Repo, state: State) -> None:
+    """Undo last pass's hiding so held files are re-judged from scratch."""
+    f = _exclude_path(repo)
+    if f.is_file():
+        lines = f.read_text().splitlines()
+        if EXC_BEGIN in lines:
+            keep, skipping = [], False
+            for line in lines:
+                if line == EXC_BEGIN:
+                    skipping = True
+                elif line == EXC_END:
+                    skipping = False
+                elif not skipping:
+                    keep.append(line)
+            f.write_text("\n".join(keep) + ("\n" if keep else ""))
+    skipped = state.data.pop("skip_worktree", [])
+    if skipped:
+        data = b"\0".join(x.encode("utf-8", "surrogateescape") for x in skipped) + b"\0"
+        repo.git("update-index", "--no-skip-worktree", "-z", "--stdin", input=data,
+                 text=False, check=False)
+
+
+def hide_held(repo: Repo, state: State, held: list[str]) -> None:
+    """Untracked held files go in .git/info/exclude; tracked ones get skip-worktree."""
+    if not held:
+        return
+    tracked = set()
+    r = repo.git("ls-files", "-z", "--", *held, text=False, check=False).stdout
+    for x in r.split(b"\0"):
+        if x:
+            tracked.add(x.decode("utf-8", "surrogateescape"))
+    untracked = [p for p in held if p not in tracked]
+    if untracked:
+        f = _exclude_path(repo)
+        f.parent.mkdir(parents=True, exist_ok=True)
+        cur = f.read_text() if f.is_file() else ""
+        if cur and not cur.endswith("\n"):
+            cur += "\n"
+        f.write_text(cur + "\n".join([EXC_BEGIN, *map(_gitignore_escape, sorted(untracked)), EXC_END]) + "\n")
+    if tracked:
+        data = b"\0".join(x.encode("utf-8", "surrogateescape") for x in sorted(tracked)) + b"\0"
+        repo.git("update-index", "--skip-worktree", "-z", "--stdin", input=data,
+                 text=False, check=False)
+        state.data["skip_worktree"] = sorted(tracked)
+
+
 def ahead_count(repo: Repo, cfg: dict) -> int | None:
     up = repo.git("rev-parse", "-q", "--verify", "--abbrev-ref", f"{cfg['branch']}@{{u}}",
                   check=False)
@@ -510,6 +577,7 @@ def run_pass(root: Path, dry: bool, force_quiet: bool, trailer: str = "") -> int
     else:
         clear_alert(state, "stignore")
 
+    unhide_held(repo, state)
     changes, nested, unmerged = pending_changes(repo)
     if nested:
         log(f"skipping {len(nested)} nested repo(s): {', '.join(nested[:5])}")
@@ -588,6 +656,7 @@ def run_pass(root: Path, dry: bool, force_quiet: bool, trailer: str = "") -> int
     if held:
         for p, why in sorted(held.items()):
             log(f"held back: {p}: {why}")
+        hide_held(repo, state, sorted(held))
         if not dry:
             alert_once(cfg, state, "held",
                        f"{name}: autocommit held back {len(held)} file(s)",
