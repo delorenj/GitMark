@@ -421,12 +421,24 @@ def batches(files: dict[str, str], cfg: dict) -> list[dict[str, str]]:
 # the pass
 # --------------------------------------------------------------------------
 
-def stage(repo: Repo, paths: list[str]) -> None:
-    if not paths:
-        return
-    data = b"\0".join(x.encode("utf-8", "surrogateescape") for x in paths) + b"\0"
-    repo.git("add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul", input=data,
-             text=False)
+def stage(repo: Repo, files: dict[str, str]) -> None:
+    """Stage by kind so tracked-but-ignored paths never trip `git add`'s ignore check."""
+    def nul(paths: list[str]) -> bytes:
+        return b"\0".join(x.encode("utf-8", "surrogateescape") for x in paths) + b"\0"
+
+    by_kind: dict[str, list[str]] = defaultdict(list)
+    for p, k in files.items():
+        by_kind[k].append(p)
+    flags = ("--pathspec-from-file=-", "--pathspec-file-nul")
+    if by_kind["D"]:
+        # update-index, not `git rm`: it also drops a stale gitlink without demanding a
+        # staged .gitmodules, and ignores the ignore rules.
+        repo.git("update-index", "--force-remove", "-z", "--stdin",
+                 input=nul(sorted(by_kind["D"])), text=False)
+    if by_kind["M"]:
+        repo.git("add", "-u", *flags, input=nul(sorted(by_kind["M"])), text=False)
+    if by_kind["A"]:
+        repo.git("add", "-A", *flags, input=nul(sorted(by_kind["A"])), text=False)
 
 
 def ahead_count(repo: Repo, cfg: dict) -> int | None:
@@ -458,9 +470,11 @@ def do_push(repo: Repo, cfg: dict, state: State) -> bool:
     return False
 
 
-def run_pass(root: Path, dry: bool, force_quiet: bool) -> int:
+def run_pass(root: Path, dry: bool, force_quiet: bool, trailer: str = "") -> int:
     repo = Repo(root)
     cfg = load_config(repo.root)
+    if trailer:
+        cfg["trailer"] = trailer
     name = repo.root.name
     state = State(repo)
     lock = open(repo.gitdir / "autocommit.lock", "w")
@@ -528,7 +542,7 @@ def run_pass(root: Path, dry: bool, force_quiet: bool) -> int:
                     pass
 
         repo.git("reset", "-q", check=False)
-        stage(repo, sorted(ready))
+        stage(repo, ready)
 
         guard = Guard(repo, cfg)
         live = sorted(p for p, k in ready.items() if k != "D")
@@ -552,7 +566,7 @@ def run_pass(root: Path, dry: bool, force_quiet: bool) -> int:
         else:
             msgfile = repo.gitdir / "autocommit-msg.txt"
             for i, batch in enumerate(plan, 1):
-                stage(repo, sorted(batch))
+                stage(repo, batch)
                 if repo.git("diff", "--cached", "--quiet", check=False).returncode == 0:
                     continue
                 msgfile.write_text(build_message(batch, cfg, (i, len(plan))))
@@ -574,11 +588,12 @@ def run_pass(root: Path, dry: bool, force_quiet: bool) -> int:
     if held:
         for p, why in sorted(held.items()):
             log(f"held back: {p}: {why}")
-        alert_once(cfg, state, "held",
-                   f"{name}: autocommit held back {len(held)} file(s)",
-                   [f"{p}  [{why}]" for p, why in sorted(held.items())]
-                   + ["never bypassed: fix the content, ignore the path, or leave it out"])
-    else:
+        if not dry:
+            alert_once(cfg, state, "held",
+                       f"{name}: autocommit held back {len(held)} file(s)",
+                       [f"{p}  [{why}]" for p, why in sorted(held.items())]
+                       + ["never bypassed: fix the content, ignore the path, or leave it out"])
+    elif not dry:
         clear_alert(state, "held")
 
     if not dry and cfg["push"] and rc == 0:
@@ -637,6 +652,7 @@ def main() -> int:
     r = sub.add_parser("run", help="one debounced stage/commit/push pass")
     r.add_argument("path", nargs="?", default=".")
     r.add_argument("--dry-run", action="store_true", help="screen and report; commit nothing")
+    r.add_argument("--trailer", default="", help="last line appended to every commit message")
     r.add_argument("--force-quiet", action="store_true",
                    help="ignore the debounce window (catch-up / tests only)")
     s = sub.add_parser("status", help="show pending state as JSON")
@@ -656,7 +672,7 @@ def main() -> int:
     root = Path(top.stdout.strip())
     try:
         if a.cmd == "run":
-            return run_pass(root, a.dry_run, a.force_quiet)
+            return run_pass(root, a.dry_run, a.force_quiet, a.trailer)
         if a.cmd == "status":
             return cmd_status(root)
         return cmd_init(root)
