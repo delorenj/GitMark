@@ -234,20 +234,33 @@ git-autocommit run   /path/to/vault      # one pass; --dry-run to screen only
 git-autocommit status /path/to/vault     # JSON: pending, busy, ahead, last run
 ```
 
-What a pass does, in order: lock; refuse mid-rebase/merge; re-attach a hijacked HEAD to
-`branch` (fast-forward only, diverged = alert); stage files unchanged for `quiet_seconds`
-(mtime and ctime, deletions judged by their parent directory); hold back files over
-`max_file_mb`, nested repos, and files the global git guard rejects (its own
-`guard_forbidden_path` / `guard_scan_diff` functions, bisected to the exact file; the commit
-hook still runs and is never skipped); commit in batches of `batch_files`; push, including
-commits left over from an earlier failed push.
+What a pass does, in order: lock; refuse mid-rebase/merge; skip while another writer has
+changes staged in a fresh index (an agent's own `git add && git commit` is never reset under
+it); re-attach a hijacked HEAD to `branch` (fast-forward only, diverged = alert); untrack
+files the repo's own `.gitignore` now matches (`untrack_ignored`; the file stays on disk;
+global excludes are not consulted), so adding a pattern is all it takes; stage files
+unchanged for `quiet_seconds` (mtime and ctime, deletions judged by their parent
+directory); hold back files over `max_file_mb`, nested repos, and files the global git guard
+rejects (its own `guard_forbidden_path` / `guard_scan_diff` functions, bisected to the exact
+file); commit in batches of `batch_files`; push, including commits left over from an earlier
+failed push.
+
+The commit hook still runs on every commit and is never skipped. If it refuses a batch the
+pre-screen passed (a newer guard section, a repo-local hook), the batch is bisected with
+`git hook run pre-commit` to the files the hook refuses on their own; those are held back
+like any other offender and the rest is committed, so one bad note never stalls the tree. A
+hook that refuses every file on its own is treated as broken: nothing is held and the pass
+fails with an alert.
 
 Alerts (`ntfy-alert`, or `GITMARK_ALERT_CMD`) fire once per distinct set of held-back files
-and repeat after `realert_hours`. State lives in `.git/autocommit-state.json`.
+and repeat after `realert_hours`. State lives in `.git/autocommit-state.json`. Held files are
+hidden from `git status` (`.git/info/exclude`, or skip-worktree when tracked) and re-judged
+every pass; outside a sparse checkout every skip-worktree bit is cleared first, so a lost
+state file cannot hide a file forever.
 
 Config (`.autocommit.toml`, all keys optional): `quiet_seconds` 120, `max_file_mb` 5,
 `batch_files` 1500, `branch` main, `remote` origin, `push` true, `alert_topic` infra,
-`realert_hours` 24, `areas_depth` 2, `trailer`, `guard_lib`.
+`realert_hours` 24, `areas_depth` 2, `trailer`, `guard_lib`, `untrack_ignored` true.
 
 Syncthing folders: put `/.git` in `.stignore` on the host that runs git so only one machine
 ever has a `.git`. `status` and every pass warn when it is missing.

@@ -37,6 +37,20 @@ Config: `<repo>/.autocommit.toml`, table [autocommit]. Every key is optional.
   areas_depth    = 2          # path components that name an "area" in messages
   trailer        = ""         # optional last line of every commit message
   guard_lib      = "~/.config/git/hooks/_guard.sh"
+  untrack_ignored = true      # a tracked file that the repo's own .gitignore files now
+                              # match is untracked (git rm --cached; the file stays on
+                              # disk). Global excludes and info/exclude are NOT honoured
+                              # here, so a machine-wide ignore never untracks content.
+
+Commit-hook refusals the pre-screen did not predict (a new guard section, a repo-local
+hook) never stall the tree: the refused batch is bisected with `git hook run
+pre-commit` down to the files the hook rejects, those are held back like any other
+offender, and the rest is committed. A hook that refuses every file on its own is a
+broken hook, not a bad file: nothing is held, the pass fails and alerts.
+
+A pass is skipped while someone else is mid-commit (staged changes in an index
+written within quiet_seconds), so an agent's own `git add && git commit` is never
+reset out from under it.
 
 Env overrides (tests/ops): GITMARK_ALERT_CMD (argv, default ntfy-alert),
 GITMARK_GUARD (guard lib path).
@@ -71,6 +85,7 @@ DEFAULTS = {
     "areas_depth": 2,
     "trailer": "",
     "guard_lib": "~/.config/git/hooks/_guard.sh",
+    "untrack_ignored": True,
 }
 
 CONFIG_NAME = ".autocommit.toml"
@@ -268,6 +283,28 @@ def pending_changes(repo: Repo) -> tuple[dict[str, str], list[str], list[str]]:
     return changes, nested, unmerged
 
 
+def tracked_but_ignored(repo: Repo) -> list[str]:
+    """Tracked paths the repo's OWN .gitignore files match (global excludes not consulted)."""
+    out = repo.git("ls-files", "-z", "-c", "-i", "--exclude-per-directory=.gitignore",
+                   text=False, check=False, literal=False).stdout
+    paths = [x.decode("utf-8", "surrogateescape") for x in out.split(b"\0") if x]
+    # never untrack the ignore file itself or the autocommit config
+    return [p for p in paths if Path(p).name not in (".gitignore", CONFIG_NAME)]
+
+
+def index_busy(repo: Repo, quiet: float) -> bool:
+    """True while another writer has staged changes in a freshly written index."""
+    if repo.git("rev-parse", "-q", "--verify", "HEAD", check=False).returncode != 0:
+        return False
+    if repo.git("diff", "--cached", "--quiet", check=False).returncode == 0:
+        return False
+    try:
+        age = time.time() - os.stat(repo.gitdir / "index").st_mtime
+    except FileNotFoundError:
+        return False
+    return age < quiet
+
+
 def last_touch(root: Path, path: str, kind: str) -> float:
     """Newest of mtime/ctime for a path; deletions use the nearest existing parent dir."""
     p = root / path
@@ -329,7 +366,9 @@ class Guard:
         return p.returncode == 0
 
     def staged_diff(self, paths: list[str] | None) -> bytes:
-        args = ["diff", "--cached", "-U0", "--no-color", "--no-ext-diff", "--diff-filter=ACMR"]
+        # No --diff-filter: the pre-commit hook scans the whole staged diff, typechanges
+        # included, so the pre-screen must see exactly what the hook will see.
+        args = ["diff", "--cached", "-U0", "--no-color", "--no-ext-diff", "--no-renames"]
         if paths is not None:
             args += ["--", *paths]
         return self.repo.git(*args, text=False, check=False).stdout
@@ -371,6 +410,8 @@ def build_message(files: dict[str, str], cfg: dict, part: tuple[int, int] | None
         areas[area_of(p, int(cfg["areas_depth"]))][k] += 1
     ranked = sorted(areas.items(), key=lambda kv: (-sum(kv[1].values()), kv[0]))
     delta = f"+{counts['A']} ~{counts['M']} -{counts['D']}"
+    if counts["U"]:
+        delta += f" untracked {counts['U']}"
     names = [a for a, _ in ranked[:3]]
     more = len(ranked) - len(names)
     tail = ", ".join(names) + (f" (+{more} more)" if more > 0 else "")
@@ -380,7 +421,7 @@ def build_message(files: dict[str, str], cfg: dict, part: tuple[int, int] | None
         subject = subject[:117] + "..."
     body = ["", "Areas:"]
     for a, c in ranked[:25]:
-        body.append(f"  {a}: +{c['A']} ~{c['M']} -{c['D']}")
+        body.append(f"  {a}: +{c['A']} ~{c['M']} -{c['D']}" + (f" untracked {c['U']}" if c["U"] else ""))
     if len(ranked) > 25:
         body.append(f"  ... {len(ranked) - 25} more areas")
     sample = sorted(files)[:12]
@@ -430,11 +471,12 @@ def stage(repo: Repo, files: dict[str, str]) -> None:
     for p, k in files.items():
         by_kind[k].append(p)
     flags = ("--pathspec-from-file=-", "--pathspec-file-nul")
-    if by_kind["D"]:
+    gone = by_kind["D"] + by_kind["U"]  # U = untrack: leave the index, keep the file on disk
+    if gone:
         # update-index, not `git rm`: it also drops a stale gitlink without demanding a
-        # staged .gitmodules, and ignores the ignore rules.
+        # staged .gitmodules, ignores the ignore rules, and never touches the work tree.
         repo.git("update-index", "--force-remove", "-z", "--stdin",
-                 input=nul(sorted(by_kind["D"])), text=False)
+                 input=nul(sorted(gone)), text=False)
     if by_kind["M"]:
         repo.git("add", "-u", *flags, input=nul(sorted(by_kind["M"])), text=False)
     if by_kind["A"]:
@@ -466,7 +508,7 @@ def unhide_held(repo: Repo, state: State) -> None:
     """Undo last pass's hiding so held files are re-judged from scratch."""
     f = _exclude_path(repo)
     if f.is_file():
-        lines = f.read_text().splitlines()
+        lines = f.read_text(errors="surrogateescape").splitlines()
         if EXC_BEGIN in lines:
             keep, skipping = [], False
             for line in lines:
@@ -476,10 +518,18 @@ def unhide_held(repo: Repo, state: State) -> None:
                     skipping = False
                 elif not skipping:
                     keep.append(line)
-            f.write_text("\n".join(keep) + ("\n" if keep else ""))
-    skipped = state.data.pop("skip_worktree", [])
+            f.write_text("\n".join(keep) + ("\n" if keep else ""), errors="surrogateescape")
+    skipped = set(state.data.pop("skip_worktree", []))
+    # A lost/corrupt state file must not leave a file hidden forever: outside a sparse
+    # checkout (which owns skip-worktree itself) every skip-worktree bit is ours.
+    sparse = repo.git("config", "--bool", "core.sparseCheckout", check=False).stdout.strip()
+    if sparse != "true":
+        out = repo.git("ls-files", "-z", "-t", text=False, check=False).stdout
+        for ent in out.split(b"\0"):
+            if ent[:2] == b"S ":
+                skipped.add(ent[2:].decode("utf-8", "surrogateescape"))
     if skipped:
-        data = b"\0".join(x.encode("utf-8", "surrogateescape") for x in skipped) + b"\0"
+        data = b"\0".join(x.encode("utf-8", "surrogateescape") for x in sorted(skipped)) + b"\0"
         repo.git("update-index", "--no-skip-worktree", "-z", "--stdin", input=data,
                  text=False, check=False)
 
@@ -497,10 +547,11 @@ def hide_held(repo: Repo, state: State, held: list[str]) -> None:
     if untracked:
         f = _exclude_path(repo)
         f.parent.mkdir(parents=True, exist_ok=True)
-        cur = f.read_text() if f.is_file() else ""
+        cur = f.read_text(errors="surrogateescape") if f.is_file() else ""
         if cur and not cur.endswith("\n"):
             cur += "\n"
-        f.write_text(cur + "\n".join([EXC_BEGIN, *map(_gitignore_escape, sorted(untracked)), EXC_END]) + "\n")
+        f.write_text(cur + "\n".join([EXC_BEGIN, *map(_gitignore_escape, sorted(untracked)), EXC_END]) + "\n",
+                     errors="surrogateescape")
     if tracked:
         data = b"\0".join(x.encode("utf-8", "surrogateescape") for x in sorted(tracked)) + b"\0"
         repo.git("update-index", "--skip-worktree", "-z", "--stdin", input=data,
@@ -537,6 +588,49 @@ def do_push(repo: Repo, cfg: dict, state: State) -> bool:
     return False
 
 
+def hook_refusals(repo: Repo, batch: dict[str, str]) -> set[str] | None:
+    """Bisect a batch the commit refused, with the repo's real pre-commit hook.
+
+    -> None when the hook accepts the whole batch (the failure lies elsewhere), else
+    the paths the hook refuses on their own. Leaves the index reset to HEAD."""
+    def accepted(chunk: list[str]) -> bool:
+        repo.git("reset", "-q", check=False)
+        stage(repo, {p: batch[p] for p in chunk})
+        return repo.git("hook", "run", "--ignore-missing", "pre-commit", check=False,
+                        literal=False, timeout=1800).returncode == 0
+
+    bad: set[str] = set()
+
+    def rec(chunk: list[str], known_bad: bool) -> None:
+        if not chunk or (not known_bad and accepted(chunk)):
+            return
+        if len(chunk) == 1:
+            bad.add(chunk[0])
+            return
+        mid = len(chunk) // 2
+        rec(chunk[:mid], False)
+        rec(chunk[mid:], False)
+
+    try:
+        paths = sorted(batch)
+        if accepted(paths):
+            return None
+        rec(paths, True)
+        return bad
+    finally:
+        repo.git("reset", "-q", check=False)
+
+
+def commit_batch(repo: Repo, batch: dict[str, str], msgfile: Path, msg: str) -> subprocess.CompletedProcess | None:
+    """Stage exactly `batch` and commit it. None = nothing to commit."""
+    repo.git("reset", "-q", check=False)
+    stage(repo, batch)
+    if repo.git("diff", "--cached", "--quiet", check=False).returncode == 0:
+        return None
+    msgfile.write_text(msg)
+    return repo.git("commit", "-q", "-F", str(msgfile), check=False, timeout=1800)
+
+
 def run_pass(root: Path, dry: bool, force_quiet: bool, trailer: str = "") -> int:
     repo = Repo(root)
     cfg = load_config(repo.root)
@@ -560,6 +654,11 @@ def run_pass(root: Path, dry: bool, force_quiet: bool, trailer: str = "") -> int
         return 0
     clear_alert(state, "busy")
 
+    if not force_quiet and index_busy(repo, float(cfg["quiet_seconds"])):
+        log("another writer has changes staged in a fresh index; skipping this pass")
+        state.save()
+        return 0
+
     ok, note = heal_branch(repo, cfg)
     if note:
         log(f"healed checkout: {note}")
@@ -579,6 +678,9 @@ def run_pass(root: Path, dry: bool, force_quiet: bool, trailer: str = "") -> int
 
     unhide_held(repo, state)
     changes, nested, unmerged = pending_changes(repo)
+    if cfg["untrack_ignored"]:
+        for p in tracked_but_ignored(repo):
+            changes[p] = "U"
     if nested:
         log(f"skipping {len(nested)} nested repo(s): {', '.join(nested[:5])}")
     if unmerged:
@@ -593,18 +695,19 @@ def run_pass(root: Path, dry: bool, force_quiet: bool, trailer: str = "") -> int
         quiet = float(cfg["quiet_seconds"])
         ready: dict[str, str] = {}
         for p, k in changes.items():
-            if not force_quiet and now - last_touch(repo.root, p, k) < quiet:
+            if k != "U" and not force_quiet and now - last_touch(repo.root, p, k) < quiet:
                 waiting += 1
             else:
                 ready[p] = k
 
         cap = int(float(cfg["max_file_mb"]) * 1024 * 1024)
         for p in list(ready):
-            if ready[p] != "D":
+            if ready[p] not in ("D", "U"):
                 try:
                     st = os.lstat(repo.root / p)
                     if st.st_size > cap and not os.path.islink(repo.root / p):
-                        held[p] = f"oversize ({st.st_size // 1024} KB > {cap // 1024} KB)"
+                        # no size in the reason: the alert digest must not change as it grows
+                        held[p] = f"oversize (> {cfg['max_file_mb']} MB)"
                         del ready[p]
                 except FileNotFoundError:
                     pass
@@ -613,13 +716,13 @@ def run_pass(root: Path, dry: bool, force_quiet: bool, trailer: str = "") -> int
         stage(repo, ready)
 
         guard = Guard(repo, cfg)
-        live = sorted(p for p, k in ready.items() if k != "D")
+        live = sorted(p for p, k in ready.items() if k not in ("D", "U"))
         for p in guard.forbidden_paths(live):
             held[p] = "forbidden path (global guard)"
             ready.pop(p, None)
         if held:
             repo.git("reset", "-q", "--", *[p for p in held if p not in ready], check=False)
-        live = sorted(p for p, k in ready.items() if k != "D")
+        live = sorted(p for p, k in ready.items() if k not in ("D", "U"))
         for p in guard.secret_offenders(live):
             held[p] = "secret-shaped content (global guard)"
             ready.pop(p, None)
@@ -633,23 +736,45 @@ def run_pass(root: Path, dry: bool, force_quiet: bool, trailer: str = "") -> int
                 f"{waiting} still busy; {len(held)} held back")
         else:
             msgfile = repo.gitdir / "autocommit-msg.txt"
+
+            def refused(c: subprocess.CompletedProcess, why: str) -> None:
+                title = next((l.strip() for l in c.stderr.splitlines() if "git-guard" in l),
+                             (c.stderr.strip().splitlines() or ["commit failed"])[0])
+                log(f"commit failed: {title[:200]}")
+                alert_once(cfg, state, "commit", f"{name}: autocommit commit failed",
+                           [title[:200], why])
+
             for i, batch in enumerate(plan, 1):
-                stage(repo, batch)
-                if repo.git("diff", "--cached", "--quiet", check=False).returncode == 0:
+                c = commit_batch(repo, batch, msgfile, build_message(batch, cfg, (i, len(plan))))
+                if c is None:
                     continue
-                msgfile.write_text(build_message(batch, cfg, (i, len(plan))))
-                c = repo.git("commit", "-q", "-F", str(msgfile), check=False, timeout=1800)
                 if c.returncode != 0:
-                    repo.git("reset", "-q", check=False)
-                    title = next((l.strip() for l in c.stderr.splitlines() if "git-guard" in l),
-                                 (c.stderr.strip().splitlines() or ["commit failed"])[0])
-                    log(f"commit failed: {title[:200]}")
-                    alert_once(cfg, state, "commit", f"{name}: autocommit commit failed",
-                               [title[:200], "the commit hook refused something autocommit could not pre-screen"])
-                    rc = 1
-                    break
+                    # The hook refused something the pre-screen did not predict. Find it with
+                    # the real hook instead of stalling the whole tree behind it.
+                    bad = hook_refusals(repo, batch)
+                    if bad is None:
+                        refused(c, "the commit failed outside the pre-commit hook; nothing was committed")
+                        rc = 1
+                        break
+                    if len(bad) == len(batch) and len(batch) > 1:
+                        refused(c, "the pre-commit hook refuses every file on its own: the hook is broken, not the notes")
+                        rc = 1
+                        break
+                    for p in bad:
+                        held[p] = "refused by the pre-commit hook"
+                    log(f"pre-commit hook refused {len(bad)} file(s); committing the rest")
+                    batch = {p: k for p, k in batch.items() if p not in bad}
+                    c = commit_batch(repo, batch, msgfile, build_message(batch, cfg, (i, len(plan)))) if batch else None
+                    if c is None:
+                        continue
+                    if c.returncode != 0:
+                        repo.git("reset", "-q", check=False)
+                        refused(c, "the commit still failed after holding back the refused files")
+                        rc = 1
+                        break
                 committed += len(batch)
                 log(f"committed {len(batch)} files ({i}/{len(plan)})")
+            repo.git("reset", "-q", check=False)
             if rc == 0:
                 clear_alert(state, "commit")
 
