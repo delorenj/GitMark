@@ -7,6 +7,7 @@ AI-powered git checkpoint and conflict resolution.
 - **git-checkpoint** - Stages, commits, integrates with main, and pushes. Handles submodules. Automatically resolves conflicts using the AI resolver. Commit messages are AI-narrated (see below). Router-created `wip/*` and `checkpoint/*` safety branches are always merged back into the default branch after a successful checkpoint, and the command finishes with that default branch checked out.
 - **git-checkpoint-hook** - Runs the same checkpoint flow in unattended hook mode, where external conflict-resolution calls are disabled unless explicitly opted in.
 - **gitmark-route** - When git-checkpoint is about to auto-commit from the default branch, this makes a quick LLM judgment call: create a recoverable `wip/<topic>` safety branch for substantial work, or checkpoint a tiny/safe change directly. A successful safety branch is pushed, fast-forwarded into the default branch, and left available as a recovery ref. Falls back to a `checkpoint/<date>` branch if the LLM is unavailable, so routing never blocks. Disable with `GITMARK_ROUTE=0`.
+- **git-autocommit** - Keeps a volatile, multi-writer working tree (a notes vault edited by Obsidian, Syncthing and agents at once) tracked in git with zero manual commits. One debounced pass: stages only files quiet for `quiet_seconds`, holds back oversize files, nested repos and anything the global git guard would reject (never bypassed; one ntfy alert names them), commits in readable batches with a generated message, heals a hijacked `wip/*` checkout, and pushes. Per-repo config in `.autocommit.toml`; schedule it with a Candybar. Not a sync tool and not a backup. See "git-autocommit" below.
 - **git-ai-resolver** - Analyzes git conflicts using an LLM (via OpenAI-compatible API) and resolves them autonomously. Falls back to heuristics when AI is unavailable.
 - **gitmark-narrate** - Derives the checkpoint commit message from the agent session's prompts + tool calls (bloodbank events via candystore) blended with the staged diff. Best-effort and time-bounded; falls back to a deterministic diff-summary when the event store or LLM is unavailable.
 
@@ -20,7 +21,7 @@ make install
 
 This will:
 
-- Symlink all five commands (`git-checkpoint`, `git-checkpoint-hook`, `git-ai-resolver`, `gitmark-narrate`, and `gitmark-route`) into `~/.local/bin/`
+- Symlink all six commands (`git-checkpoint`, `git-checkpoint-hook`, `git-ai-resolver`, `gitmark-narrate`, `gitmark-route`, and `git-autocommit`) into `~/.local/bin/`
 - Create `~/.config/GitMark/config.toml` with defaults (if it doesn't exist)
 - Install lefthook pre-commit hooks (if lefthook is installed)
 
@@ -220,3 +221,33 @@ test/fixtures/*
 # Example: Skip specific config files
 *.config.json
 ```
+
+## git-autocommit
+
+For trees that change faster than anyone wants to commit them. `git-checkpoint` is the
+agent-session checkpointer (all-or-nothing, narrated, branch routing); `git-autocommit` is
+the unattended one (per-file debounce, partial commits, no branch games).
+
+```sh
+git-autocommit init  /path/to/vault      # writes .autocommit.toml, opts the repo out of git-checkpoint
+git-autocommit run   /path/to/vault      # one pass; --dry-run to screen only
+git-autocommit status /path/to/vault     # JSON: pending, busy, ahead, last run
+```
+
+What a pass does, in order: lock; refuse mid-rebase/merge; re-attach a hijacked HEAD to
+`branch` (fast-forward only, diverged = alert); stage files unchanged for `quiet_seconds`
+(mtime and ctime, deletions judged by their parent directory); hold back files over
+`max_file_mb`, nested repos, and files the global git guard rejects (its own
+`guard_forbidden_path` / `guard_scan_diff` functions, bisected to the exact file; the commit
+hook still runs and is never skipped); commit in batches of `batch_files`; push, including
+commits left over from an earlier failed push.
+
+Alerts (`ntfy-alert`, or `GITMARK_ALERT_CMD`) fire once per distinct set of held-back files
+and repeat after `realert_hours`. State lives in `.git/autocommit-state.json`.
+
+Config (`.autocommit.toml`, all keys optional): `quiet_seconds` 120, `max_file_mb` 5,
+`batch_files` 1500, `branch` main, `remote` origin, `push` true, `alert_topic` infra,
+`realert_hours` 24, `areas_depth` 2, `trailer`, `guard_lib`.
+
+Syncthing folders: put `/.git` in `.stignore` on the host that runs git so only one machine
+ever has a `.git`. `status` and every pass warn when it is missing.

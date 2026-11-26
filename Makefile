@@ -2,7 +2,7 @@ PREFIX ?= $(HOME)/.local
 CONFIG_DIR ?= $(HOME)/.config/GitMark
 BIN_DIR = $(PREFIX)/bin
 
-SCRIPTS = git-checkpoint git-checkpoint-hook git-ai-resolver gitmark-narrate gitmark-route
+SCRIPTS = git-checkpoint git-checkpoint-hook git-ai-resolver gitmark-narrate gitmark-route git-autocommit
 
 .PHONY: install uninstall install-lefthook test
 
@@ -13,6 +13,7 @@ test:
 	@bash tests/route-privacy.sh
 	@bash tests/submodule-conflict.sh
 	@bash tests/narrate.sh
+	@bash tests/git-autocommit.sh
 
 install:
 	@echo "Installing GitMark..."

@@ -1,0 +1,672 @@
+#!/usr/bin/python3
+"""git-autocommit - keep a volatile, multi-writer working tree tracked in git
+with zero manual commits.
+
+Built for notes vaults (Obsidian + Syncthing + agents all write at once), usable
+by any working tree that changes faster than a human wants to commit it.
+
+One pass (`git-autocommit run`, normally fired by a Candybar):
+
+  1. Take a per-repo lock; refuse to run mid-rebase/merge.
+  2. Heal a hijacked checkout: if an agent left HEAD on a wip/* branch or a
+     detached HEAD that descends from main, fast-forward main to it and
+     re-attach. A diverged branch is alerted, never guessed at.
+  3. Debounce per file: a changed file is staged only once it has been quiet
+     (mtime AND ctime) for `quiet_seconds`. Busy files wait for the next pass,
+     so a constantly-written tree never starves.
+  4. Leave out, never bypass: files over `max_file_mb`, nested repositories,
+     and any file the GLOBAL git guard would reject (forbidden path or
+     secret-shaped content, judged by the guard's own functions) stay
+     unstaged. Everything else is committed. ONE ntfy alert names the held-back
+     files; it repeats only when the set changes or `realert_hours` pass.
+  5. Commit with a generated message (counts + changed areas), in batches of
+     at most `batch_files` so a huge catch-up is several readable commits.
+  6. Push. Unpushed commits from an earlier failed push go out too, so
+     `git unpushed` stays clean.
+
+Config: `<repo>/.autocommit.toml`, table [autocommit]. Every key is optional.
+
+  quiet_seconds  = 120        # a file must be unchanged this long to be staged
+  max_file_mb    = 5          # larger files are held back (text-only policy)
+  batch_files    = 1500       # max files per commit
+  branch         = "main"     # branch autocommit lives on
+  remote         = "origin"
+  push           = true
+  alert_topic    = "infra"    # label in the ntfy title
+  realert_hours  = 24
+  areas_depth    = 2          # path components that name an "area" in messages
+  trailer        = ""         # optional last line of every commit message
+  guard_lib      = "~/.config/git/hooks/_guard.sh"
+
+Env overrides (tests/ops): GITMARK_ALERT_CMD (argv, default ntfy-alert),
+GITMARK_GUARD (guard lib path).
+
+Subcommands: run [--dry-run] [--force-quiet] [path] | status [path] | init [path]
+Exit status: 0 clean pass (including "held back some files"), 1 a step failed.
+"""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import shlex
+import subprocess
+import sys
+import time
+import tomllib
+from collections import Counter, defaultdict
+from pathlib import Path
+
+DEFAULTS = {
+    "quiet_seconds": 120,
+    "max_file_mb": 5,
+    "batch_files": 1500,
+    "branch": "main",
+    "remote": "origin",
+    "push": True,
+    "alert_topic": "infra",
+    "realert_hours": 24,
+    "areas_depth": 2,
+    "trailer": "",
+    "guard_lib": "~/.config/git/hooks/_guard.sh",
+}
+
+CONFIG_NAME = ".autocommit.toml"
+TEMPLATE = """\
+# git-autocommit config (https://github.com/delorenj/GitMark, bin/git-autocommit).
+# Every key is optional; these are the defaults.
+[autocommit]
+quiet_seconds = 120   # a file must be unchanged this long before it is staged
+max_file_mb   = 5     # bigger files are held back, never committed
+batch_files   = 1500  # max files per commit (a big catch-up becomes several)
+branch        = "main"
+remote        = "origin"
+push          = true
+alert_topic   = "infra"
+realert_hours = 24
+areas_depth   = 2
+"""
+
+
+def log(msg: str) -> None:
+    print(f"[autocommit] {msg}", flush=True)
+
+
+class Repo:
+    def __init__(self, root: Path):
+        self.root = root
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX")}
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        env["GIT_EDITOR"] = "true"
+        self.env = env
+        self.gitdir = Path(self.git("rev-parse", "--absolute-git-dir").stdout.strip())
+
+    def git(self, *args: str, input: bytes | None = None, check: bool = True,
+            literal: bool = True, timeout: int | None = 600, text: bool = True):
+        cmd = ["git", "-c", "core.quotepath=off", "-C", str(self.root)]
+        if literal:
+            cmd.append("--literal-pathspecs")
+        cmd += list(args)
+        p = subprocess.run(cmd, input=input, capture_output=True, env=self.env,
+                           timeout=timeout)
+        if text:
+            p.stdout = p.stdout.decode("utf-8", "replace")
+            p.stderr = p.stderr.decode("utf-8", "replace")
+        if check and p.returncode != 0:
+            err = p.stderr if text else p.stderr.decode("utf-8", "replace")
+            raise RuntimeError(f"git {' '.join(args[:3])} failed: {err.strip()[:300]}")
+        return p
+
+
+def load_config(root: Path) -> dict:
+    cfg = dict(DEFAULTS)
+    f = root / CONFIG_NAME
+    if f.is_file():
+        try:
+            data = tomllib.loads(f.read_text())
+        except Exception as e:  # a broken config must not stop tracking
+            log(f"WARNING: {CONFIG_NAME} unreadable ({e}); using defaults")
+            data = {}
+        for k, v in (data.get("autocommit") or {}).items():
+            if k in DEFAULTS:
+                cfg[k] = v
+            else:
+                log(f"WARNING: unknown key {k!r} in {CONFIG_NAME}")
+    cfg["guard_lib"] = os.path.expanduser(os.environ.get("GITMARK_GUARD", cfg["guard_lib"]))
+    return cfg
+
+
+# --------------------------------------------------------------------------
+# state + alerts
+# --------------------------------------------------------------------------
+
+class State:
+    def __init__(self, repo: Repo):
+        self.path = repo.gitdir / "autocommit-state.json"
+        try:
+            self.data = json.loads(self.path.read_text())
+        except Exception:
+            self.data = {}
+
+    def save(self) -> None:
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.data, indent=1, sort_keys=True))
+        tmp.replace(self.path)
+
+
+def send_alert(cfg: dict, title: str, body: str) -> None:
+    cmd = shlex.split(os.environ.get("GITMARK_ALERT_CMD", "ntfy-alert"))
+    try:
+        subprocess.run(cmd + ["--title", title, "--priority", "default",
+                              "--tags", "warning", body],
+                       capture_output=True, timeout=60)
+    except Exception as e:
+        log(f"alert send failed: {e}")
+
+
+def alert_once(cfg: dict, state: State, key: str, title: str, lines: list[str]) -> None:
+    """Send at most one alert per distinct `lines` set, repeating after realert_hours."""
+    digest = hashlib.sha256("\n".join(sorted(lines)).encode()).hexdigest()[:16]
+    prev = state.data.setdefault("alerts", {}).get(key, {})
+    age_h = (time.time() - prev.get("at", 0)) / 3600
+    if prev.get("digest") == digest and age_h < float(cfg["realert_hours"]):
+        return
+    shown = lines[:15]
+    body = "\n".join(shown) + (f"\n... and {len(lines) - 15} more" if len(lines) > 15 else "")
+    send_alert(cfg, f"[{cfg['alert_topic']}] {title}", body)
+    state.data["alerts"][key] = {"digest": digest, "at": time.time()}
+
+
+def clear_alert(state: State, key: str) -> None:
+    state.data.setdefault("alerts", {}).pop(key, None)
+
+
+# --------------------------------------------------------------------------
+# repo hygiene
+# --------------------------------------------------------------------------
+
+def in_progress(repo: Repo) -> str | None:
+    for name, label in (("rebase-merge", "rebase"), ("rebase-apply", "rebase"),
+                        ("MERGE_HEAD", "merge"), ("CHERRY_PICK_HEAD", "cherry-pick"),
+                        ("REVERT_HEAD", "revert"), ("BISECT_LOG", "bisect")):
+        if (repo.gitdir / name).exists():
+            return label
+    if (repo.gitdir / "index.lock").exists():
+        return "index.lock"
+    return None
+
+
+def heal_branch(repo: Repo, cfg: dict) -> tuple[bool, str]:
+    """Re-attach HEAD to the configured branch if an agent hijacked the checkout."""
+    want = cfg["branch"]
+    cur = repo.git("symbolic-ref", "-q", "--short", "HEAD", check=False).stdout.strip()
+    if cur == want:
+        return True, ""
+    tip = repo.git("rev-parse", "-q", "--verify", "HEAD", check=False).stdout.strip()
+    have_main = repo.git("rev-parse", "-q", "--verify", f"refs/heads/{want}",
+                         check=False).returncode == 0
+    if not tip:
+        return True, ""  # unborn repo: nothing to heal
+    if not have_main:
+        repo.git("update-ref", f"refs/heads/{want}", tip)
+        repo.git("symbolic-ref", "HEAD", f"refs/heads/{want}")
+        return True, f"created {want} at {tip[:8]} (was on {cur or 'detached HEAD'})"
+    if repo.git("merge-base", "--is-ancestor", f"refs/heads/{want}", tip,
+                check=False).returncode == 0:
+        repo.git("update-ref", f"refs/heads/{want}", tip)
+        repo.git("symbolic-ref", "HEAD", f"refs/heads/{want}")
+        return True, f"re-attached to {want} (fast-forwarded from {cur or 'detached HEAD'})"
+    return False, (f"HEAD is on {cur or 'a detached commit'} which diverged from {want}; "
+                   f"not touching it")
+
+
+def stignore_covers_git(root: Path) -> bool | None:
+    """None = not a Syncthing folder; True/False = whether .git is ignored there."""
+    if not (root / ".stfolder").exists():
+        return None
+    f = root / ".stignore"
+    if not f.is_file():
+        return False
+    for line in f.read_text(errors="replace").splitlines():
+        s = line.strip()
+        if s in ("/.git", ".git", "/.git/", ".git/", "(?d)/.git", "(?d).git"):
+            return True
+    return False
+
+
+# --------------------------------------------------------------------------
+# change discovery
+# --------------------------------------------------------------------------
+
+def pending_changes(repo: Repo) -> tuple[dict[str, str], list[str], list[str]]:
+    """-> (changes {path: A|M|D}, nested_repos, unmerged)."""
+    out = repo.git("status", "--porcelain=v1", "-z", "-uall", "--no-renames",
+                   "--ignore-submodules=none", text=False).stdout
+    changes: dict[str, str] = {}
+    nested: list[str] = []
+    unmerged: list[str] = []
+    for ent in out.split(b"\0"):
+        if len(ent) < 4:
+            continue
+        xy, path = ent[:2].decode(), ent[3:].decode("utf-8", "surrogateescape")
+        if path.endswith("/"):
+            nested.append(path)
+            continue
+        if "U" in xy or xy in ("AA", "DD"):
+            unmerged.append(path)
+            continue
+        if xy == "??" or "A" in xy:
+            kind = "A"
+        elif "D" in xy:
+            kind = "D"
+        else:
+            kind = "M"
+        changes[path] = kind
+    return changes, nested, unmerged
+
+
+def last_touch(root: Path, path: str, kind: str) -> float:
+    """Newest of mtime/ctime for a path; deletions use the nearest existing parent dir."""
+    p = root / path
+    try:
+        if kind != "D":
+            st = os.lstat(p)
+            return max(st.st_mtime, st.st_ctime)
+    except FileNotFoundError:
+        pass
+    q = p.parent
+    while True:
+        try:
+            st = os.lstat(q)
+            return max(st.st_mtime, st.st_ctime)
+        except FileNotFoundError:
+            if q == root or q == q.parent:
+                return 0.0
+            q = q.parent
+
+
+def area_of(path: str, depth: int) -> str:
+    parts = path.split("/")
+    if len(parts) == 1:
+        return "(root)"
+    return "/".join(parts[:min(depth, len(parts) - 1)])
+
+
+# --------------------------------------------------------------------------
+# guard screening (uses the GLOBAL guard's own functions, never a copy)
+# --------------------------------------------------------------------------
+
+class Guard:
+    def __init__(self, repo: Repo, cfg: dict):
+        self.repo = repo
+        self.lib = cfg["guard_lib"]
+        self.python = "/usr/bin/python3"
+        self.available = Path(self.lib).is_file()
+        if not self.available:
+            log(f"WARNING: guard lib {self.lib} not found; relying on the commit hook alone")
+
+    def _bash(self, script: str, stdin: bytes, cwd: Path) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            ["bash", "-c", f'. "$1"; shift; {script}', "guard", self.lib],
+            input=stdin, capture_output=True, cwd=cwd, env=self.repo.env, timeout=1800)
+
+    def forbidden_paths(self, paths: list[str]) -> set[str]:
+        if not self.available or not paths:
+            return set()
+        script = ('while IFS= read -r -d "" f; do '
+                  'if guard_forbidden_path "$f"; then printf "%s\\0" "$f"; fi; done')
+        p = self._bash(script, b"\0".join(x.encode("utf-8", "surrogateescape") for x in paths) + b"\0",
+                       self.repo.root)
+        return {x.decode("utf-8", "surrogateescape") for x in p.stdout.split(b"\0") if x}
+
+    def diff_is_clean(self, diff: bytes) -> bool:
+        if not self.available or not diff:
+            return True
+        p = self._bash("guard_scan_diff", diff, self.repo.root)  # stderr (redacted hits) dropped on purpose
+        return p.returncode == 0
+
+    def staged_diff(self, paths: list[str] | None) -> bytes:
+        args = ["diff", "--cached", "-U0", "--no-color", "--no-ext-diff", "--diff-filter=ACMR"]
+        if paths is not None:
+            args += ["--", *paths]
+        return self.repo.git(*args, text=False, check=False).stdout
+
+    def secret_offenders(self, paths: list[str]) -> set[str]:
+        """Bisect the staged diff down to the files whose added lines trip the guard."""
+        if not self.available or not paths:
+            return set()
+        if self.diff_is_clean(self.staged_diff(None)):
+            return set()
+        bad: set[str] = set()
+
+        def rec(chunk: list[str]) -> None:
+            if not chunk:
+                return
+            if self.diff_is_clean(self.staged_diff(chunk)):
+                return
+            if len(chunk) == 1:
+                bad.add(chunk[0])
+                return
+            mid = len(chunk) // 2
+            rec(chunk[:mid])
+            rec(chunk[mid:])
+
+        # chunk the first level so argv stays small
+        for i in range(0, len(paths), 400):
+            rec(paths[i:i + 400])
+        return bad
+
+
+# --------------------------------------------------------------------------
+# commit message
+# --------------------------------------------------------------------------
+
+def build_message(files: dict[str, str], cfg: dict, part: tuple[int, int] | None) -> str:
+    counts = Counter(files.values())
+    areas: dict[str, Counter] = defaultdict(Counter)
+    for p, k in files.items():
+        areas[area_of(p, int(cfg["areas_depth"]))][k] += 1
+    ranked = sorted(areas.items(), key=lambda kv: (-sum(kv[1].values()), kv[0]))
+    delta = f"+{counts['A']} ~{counts['M']} -{counts['D']}"
+    names = [a for a, _ in ranked[:3]]
+    more = len(ranked) - len(names)
+    tail = ", ".join(names) + (f" (+{more} more)" if more > 0 else "")
+    pt = f" [{part[0]}/{part[1]}]" if part and part[1] > 1 else ""
+    subject = f"autocommit{pt}: {len(files)} files ({delta}): {tail}"
+    if len(subject) > 120:
+        subject = subject[:117] + "..."
+    body = ["", "Areas:"]
+    for a, c in ranked[:25]:
+        body.append(f"  {a}: +{c['A']} ~{c['M']} -{c['D']}")
+    if len(ranked) > 25:
+        body.append(f"  ... {len(ranked) - 25} more areas")
+    sample = sorted(files)[:12]
+    body += ["", "Files:"] + [f"  {k}  {p}" for p in sample for k in [files[p]]]
+    if len(files) > len(sample):
+        body.append(f"  ... {len(files) - len(sample)} more")
+    msg = subject + "\n" + "\n".join(body) + "\n"
+    if cfg.get("trailer"):
+        msg += "\n" + str(cfg["trailer"]) + "\n"
+    return msg
+
+
+def batches(files: dict[str, str], cfg: dict) -> list[dict[str, str]]:
+    limit = max(1, int(cfg["batch_files"]))
+    if len(files) <= limit:
+        return [files]
+    by_area: dict[str, list[str]] = defaultdict(list)
+    for p in sorted(files):
+        by_area[area_of(p, int(cfg["areas_depth"]))].append(p)
+    out: list[dict[str, str]] = []
+    cur: dict[str, str] = {}
+    for a in sorted(by_area):
+        for p in by_area[a]:
+            cur[p] = files[p]
+            if len(cur) >= limit:
+                out.append(cur)
+                cur = {}
+        # close a batch at an area boundary when it is already half full
+        if len(cur) >= limit // 2:
+            out.append(cur)
+            cur = {}
+    if cur:
+        out.append(cur)
+    return out
+
+
+# --------------------------------------------------------------------------
+# the pass
+# --------------------------------------------------------------------------
+
+def stage(repo: Repo, paths: list[str]) -> None:
+    if not paths:
+        return
+    data = b"\0".join(x.encode("utf-8", "surrogateescape") for x in paths) + b"\0"
+    repo.git("add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul", input=data,
+             text=False)
+
+
+def ahead_count(repo: Repo, cfg: dict) -> int | None:
+    up = repo.git("rev-parse", "-q", "--verify", "--abbrev-ref", f"{cfg['branch']}@{{u}}",
+                  check=False)
+    if up.returncode != 0:
+        return None
+    r = repo.git("rev-list", "--count", f"{cfg['branch']}@{{u}}..{cfg['branch']}", check=False)
+    return int(r.stdout.strip() or 0)
+
+
+def do_push(repo: Repo, cfg: dict, state: State) -> bool:
+    ahead = ahead_count(repo, cfg)
+    if ahead == 0:
+        clear_alert(state, "push")
+        return True
+    args = ["push", "-q"]
+    if ahead is None:
+        args += ["-u"]
+    args += [cfg["remote"], cfg["branch"]]
+    p = repo.git(*args, check=False, timeout=1800)
+    if p.returncode == 0:
+        clear_alert(state, "push")
+        return True
+    first = next((l for l in (p.stderr.strip().splitlines() or [""]) if l.strip()), "push failed")
+    log(f"push failed: {first[:200]}")
+    alert_once(cfg, state, "push", f"{repo.root.name}: autocommit push failed",
+               [first[:200], "commits stay local until the push works; autocommit retries each pass"])
+    return False
+
+
+def run_pass(root: Path, dry: bool, force_quiet: bool) -> int:
+    repo = Repo(root)
+    cfg = load_config(repo.root)
+    name = repo.root.name
+    state = State(repo)
+    lock = open(repo.gitdir / "autocommit.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        log("another pass holds the lock; skipping")
+        return 0
+
+    busy = in_progress(repo)
+    if busy:
+        log(f"{busy} in progress; skipping this pass")
+        alert_once(cfg, state, "busy", f"{name}: autocommit paused ({busy})",
+                   [f"a {busy} is in progress in {repo.root}", "autocommit resumes when it finishes"])
+        state.save()
+        return 0
+    clear_alert(state, "busy")
+
+    ok, note = heal_branch(repo, cfg)
+    if note:
+        log(f"healed checkout: {note}")
+    if not ok:
+        log(f"ERROR: {note}")
+        alert_once(cfg, state, "hijack", f"{name}: checkout diverged", [note, str(repo.root)])
+        state.save()
+        return 1
+    clear_alert(state, "hijack")
+
+    sync = stignore_covers_git(repo.root)
+    if sync is False:
+        alert_once(cfg, state, "stignore", f"{name}: Syncthing would sync .git",
+                   [f"{repo.root}/.stignore has no '/.git' line; add it so only this host runs git"])
+    else:
+        clear_alert(state, "stignore")
+
+    changes, nested, unmerged = pending_changes(repo)
+    if nested:
+        log(f"skipping {len(nested)} nested repo(s): {', '.join(nested[:5])}")
+    if unmerged:
+        log(f"skipping {len(unmerged)} unmerged path(s)")
+
+    rc = 0
+    committed = 0
+    held: dict[str, str] = {}
+    waiting = 0
+    if changes:
+        now = time.time()
+        quiet = float(cfg["quiet_seconds"])
+        ready: dict[str, str] = {}
+        for p, k in changes.items():
+            if not force_quiet and now - last_touch(repo.root, p, k) < quiet:
+                waiting += 1
+            else:
+                ready[p] = k
+
+        cap = int(float(cfg["max_file_mb"]) * 1024 * 1024)
+        for p in list(ready):
+            if ready[p] != "D":
+                try:
+                    st = os.lstat(repo.root / p)
+                    if st.st_size > cap and not os.path.islink(repo.root / p):
+                        held[p] = f"oversize ({st.st_size // 1024} KB > {cap // 1024} KB)"
+                        del ready[p]
+                except FileNotFoundError:
+                    pass
+
+        repo.git("reset", "-q", check=False)
+        stage(repo, sorted(ready))
+
+        guard = Guard(repo, cfg)
+        live = sorted(p for p, k in ready.items() if k != "D")
+        for p in guard.forbidden_paths(live):
+            held[p] = "forbidden path (global guard)"
+            ready.pop(p, None)
+        if held:
+            repo.git("reset", "-q", "--", *[p for p in held if p not in ready], check=False)
+        live = sorted(p for p, k in ready.items() if k != "D")
+        for p in guard.secret_offenders(live):
+            held[p] = "secret-shaped content (global guard)"
+            ready.pop(p, None)
+            repo.git("reset", "-q", "--", p, check=False)
+
+        # the index now holds exactly `ready`; rebuild per batch so commits stay small
+        repo.git("reset", "-q", check=False)
+        plan = batches(ready, cfg) if ready else []
+        if dry:
+            log(f"DRY RUN: would commit {len(ready)} files in {len(plan)} commit(s); "
+                f"{waiting} still busy; {len(held)} held back")
+        else:
+            msgfile = repo.gitdir / "autocommit-msg.txt"
+            for i, batch in enumerate(plan, 1):
+                stage(repo, sorted(batch))
+                if repo.git("diff", "--cached", "--quiet", check=False).returncode == 0:
+                    continue
+                msgfile.write_text(build_message(batch, cfg, (i, len(plan))))
+                c = repo.git("commit", "-q", "-F", str(msgfile), check=False, timeout=1800)
+                if c.returncode != 0:
+                    repo.git("reset", "-q", check=False)
+                    title = next((l.strip() for l in c.stderr.splitlines() if "git-guard" in l),
+                                 (c.stderr.strip().splitlines() or ["commit failed"])[0])
+                    log(f"commit failed: {title[:200]}")
+                    alert_once(cfg, state, "commit", f"{name}: autocommit commit failed",
+                               [title[:200], "the commit hook refused something autocommit could not pre-screen"])
+                    rc = 1
+                    break
+                committed += len(batch)
+                log(f"committed {len(batch)} files ({i}/{len(plan)})")
+            if rc == 0:
+                clear_alert(state, "commit")
+
+    if held:
+        for p, why in sorted(held.items()):
+            log(f"held back: {p}: {why}")
+        alert_once(cfg, state, "held",
+                   f"{name}: autocommit held back {len(held)} file(s)",
+                   [f"{p}  [{why}]" for p, why in sorted(held.items())]
+                   + ["never bypassed: fix the content, ignore the path, or leave it out"])
+    else:
+        clear_alert(state, "held")
+
+    if not dry and cfg["push"] and rc == 0:
+        if not do_push(repo, cfg, state):
+            rc = 1
+    state.data["last_run"] = {"at": time.time(), "committed": committed, "waiting": waiting,
+                              "held": len(held), "rc": rc}
+    state.save()
+    log(f"done: committed={committed} waiting={waiting} held={len(held)} "
+        f"nested_skipped={len(nested)} rc={rc}")
+    return rc
+
+
+def cmd_status(root: Path) -> int:
+    repo = Repo(root)
+    cfg = load_config(repo.root)
+    changes, nested, unmerged = pending_changes(repo)
+    quiet = float(cfg["quiet_seconds"])
+    now = time.time()
+    busy = [p for p, k in changes.items() if now - last_touch(repo.root, p, k) < quiet]
+    cur = repo.git("symbolic-ref", "-q", "--short", "HEAD", check=False).stdout.strip() or "(detached)"
+    ahead = ahead_count(repo, cfg)
+    st = State(repo).data.get("last_run")
+    print(json.dumps({
+        "repo": str(repo.root), "branch": cur, "expected_branch": cfg["branch"],
+        "pending": len(changes), "busy_now": len(busy), "nested_repos_skipped": len(nested),
+        "unmerged": len(unmerged), "ahead_of_upstream": ahead,
+        "syncthing_ignores_git": stignore_covers_git(repo.root), "last_run": st,
+        "config": {k: cfg[k] for k in ("quiet_seconds", "max_file_mb", "batch_files", "branch")},
+    }, indent=1))
+    return 0
+
+
+def cmd_init(root: Path) -> int:
+    repo = Repo(root)
+    f = repo.root / CONFIG_NAME
+    if not f.exists():
+        f.write_text(TEMPLATE)
+        log(f"wrote {f}")
+    # GitMark's own checkpointer must not also operate here (wip/* branch hijack)
+    repo.git("config", "gitmark.checkpoint", "false")
+    log("set git config gitmark.checkpoint=false (git-checkpoint opts out of this repo)")
+    sync = stignore_covers_git(repo.root)
+    if sync is False:
+        log("WARNING: this is a Syncthing folder and .stignore does not ignore /.git. "
+            "Add a line '/.git' so only this host runs git.")
+    log(f"next: add a Candybar, e.g. in {repo.root}: candybar create --no-tui --name "
+        f"{repo.root.name.lower()}-autocommit --schedule '*/5 * * * *' "
+        f"--exec 'git-autocommit run' --disabled")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="git-autocommit", description=__doc__.split("\n\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    r = sub.add_parser("run", help="one debounced stage/commit/push pass")
+    r.add_argument("path", nargs="?", default=".")
+    r.add_argument("--dry-run", action="store_true", help="screen and report; commit nothing")
+    r.add_argument("--force-quiet", action="store_true",
+                   help="ignore the debounce window (catch-up / tests only)")
+    s = sub.add_parser("status", help="show pending state as JSON")
+    s.add_argument("path", nargs="?", default=".")
+    i = sub.add_parser("init", help="write .autocommit.toml and opt the repo out of git-checkpoint")
+    i.add_argument("path", nargs="?", default=".")
+    a = ap.parse_args()
+
+    start = Path(a.path).resolve()
+    top = subprocess.run(["git", "-C", str(start), "rev-parse", "--show-toplevel"],
+                         capture_output=True, text=True,
+                         env={k: v for k, v in os.environ.items()
+                              if k not in ("GIT_DIR", "GIT_WORK_TREE")})
+    if top.returncode != 0:
+        print(f"git-autocommit: {start} is not inside a git repository", file=sys.stderr)
+        return 2
+    root = Path(top.stdout.strip())
+    try:
+        if a.cmd == "run":
+            return run_pass(root, a.dry_run, a.force_quiet)
+        if a.cmd == "status":
+            return cmd_status(root)
+        return cmd_init(root)
+    except subprocess.TimeoutExpired as e:
+        log(f"ERROR: timed out: {e.cmd[:4]}")
+        return 1
+    except RuntimeError as e:
+        log(f"ERROR: {e}")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
