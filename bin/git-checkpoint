@@ -496,7 +496,7 @@ secret_guard() {
   while IFS= read -r -d '' f; do
     base="${f##*/}"
     case "$base" in
-      *.example|*.sample|*.template|*.dist|*.op) continue ;;  # safe templates / 1Password refs
+      *.example|*.sample|*.template|*.dist|*.op) continue ;;  # safe templates / DeLoSecrets refs
     esac
     case "$base" in
       .env|.env.*) stripped+=("$f") ;;
@@ -520,7 +520,7 @@ secret_guard() {
   # --- Layer 2: scan staged ADDED lines for secret material; ABORT on hit ---
   local added pat
   added="$(git diff --cached --no-color -U0 --diff-filter=ACM 2>/dev/null | grep '^+' | grep -v '^+++' || true)"
-  # High-signal patterns: GitHub tokens, AWS keys, Slack, 1Password service tokens,
+  # High-signal patterns: GitHub tokens, AWS keys, Slack, DeLoSecrets service tokens,
   # Vault service tokens, common LLM API keys, PEM private keys.
   pat='ghp_[A-Za-z0-9]{36}|gh[osru]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{60,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|ops_[A-Za-z0-9_-]{40,}|hvs\.[A-Za-z0-9_-]{20,}|sk-ant-[A-Za-z0-9_-]{24,}|sk-or-v1-[A-Za-z0-9]{20,}|sk-proj-[A-Za-z0-9_-]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----'
   if [[ -n "$added" ]] && printf '%s\n' "$added" | grep -aEq "$pat"; then

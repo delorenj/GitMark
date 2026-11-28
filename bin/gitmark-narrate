@@ -27,7 +27,7 @@
 #
 # The API key is resolved from (in order): GITMARK_NARRATE_API_KEY, the config
 # `api_key` field, then the provider env var (KIMI_API_KEY / AUTOMATICAI_API_KEY / OPENROUTER_API_KEY /
-# OPENAI_API_KEY). Any of these may be a 1Password `op://vault/item/field`
+# OPENAI_API_KEY). Any of these may be a DeLoSecrets `op://vault/item/field`
 # reference, dereferenced at runtime via the `op` CLI.
 #   GITMARK_NARRATE_MAXDIFF        max diff lines fed to the LLM (default 400)
 #   GITMARK_NARRATE_MAXEVENTS      max bloodbank events pulled (default 250)
@@ -72,7 +72,7 @@ fi
 
 # --- Read a value from the simple `key = "value"` TOML (same parser as resolver) ---
 # NOTE: this strips ALL whitespace, so it is only safe for single-token values
-# like provider/model. For values that may contain spaces (e.g. a 1Password
+# like provider/model. For values that may contain spaces (e.g. a DeLoSecrets
 # `op://vault/item/API Keys/field` reference) use read_config_value below.
 read_config() {
   local key="$1"
@@ -95,7 +95,7 @@ read_config_value() {
     }' "$CONFIG_FILE"
 }
 
-# --- Dereference a secret that may be a 1Password `op://` reference -----------
+# --- Dereference a secret that may be a DeLoSecrets `op://` reference -----------
 # A literal value passes through unchanged. An `op://...` reference is resolved
 # via the `op` CLI (needs OP_SERVICE_ACCOUNT_TOKEN or a signed-in session; the
 # session-end hook has it, a bare cron job typically does not). Failure -> empty,
@@ -276,7 +276,7 @@ call_ai() {
 
   # Key precedence: explicit narrate override -> config `api_key` (may be an
   # op:// ref) -> provider env var. Config wins over the (possibly stale/shared)
-  # provider env var so a GitMark-specific 1Password key is used when present.
+  # provider env var so a GitMark-specific DeLoSecrets key is used when present.
   key_ref="${GITMARK_NARRATE_API_KEY:-}"
   [[ -z "$key_ref" ]] && key_ref="$(read_config_value api_key)"
   api_key="$(resolve_secret "$key_ref")"

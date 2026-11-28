@@ -234,7 +234,7 @@ read_config_value() {
         }' "$CONFIG_FILE"
 }
 
-# Dereference a secret that may be a 1Password op:// reference (via `op read`,
+# Dereference a secret that may be a DeLoSecrets op:// reference (via `op read`,
 # needs OP_SERVICE_ACCOUNT_TOKEN or a signed-in session). Literals pass through.
 resolve_secret() {
     local v="$1"
@@ -302,7 +302,7 @@ call_ai() {
             ;;
     esac
 
-    # Key precedence: config `api_key` (may be a 1Password op:// ref) over the
+    # Key precedence: config `api_key` (may be a DeLoSecrets op:// ref) over the
     # provider env var, so a GitMark-specific key is used when present.
     key_ref="$(read_config_value api_key)"
     api_key="$(resolve_secret "$key_ref")"

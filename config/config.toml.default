@@ -1,7 +1,7 @@
 provider = "ollama"
 model = "qwen3.5:35b"
 
-# Optional: API key for the chosen provider. May be a literal key OR a 1Password
+# Optional: API key for the chosen provider. May be a literal key OR a DeLoSecrets
 # reference (`op://vault/item/field`) resolved at runtime via `op read` (needs
 # OP_SERVICE_ACCOUNT_TOKEN or a signed-in session). If unset, the provider env
 # var is used (KIMI_API_KEY / AUTOMATICAI_API_KEY / OPENROUTER_API_KEY / OPENAI_API_KEY). Not needed
